@@ -3,8 +3,8 @@ ini_set('display_errors', 1);
 error_reporting(E_ALL);
 
 // Use your actual Live keys here
-$key = "YOUR_PESAPAL_KEY";
-$secret = "YOUR_PESAPAL_SECRET";
+$key = "rWWWv9W3yQFgdwFyEUqZ6lwf1CWp2rod";
+$secret = "ZKvASVj5ysdkTUqkGMgVQb9IMTE";
 
 $ch = curl_init("https://pay.pesapal.com/v3/api/Auth/RequestToken");
 curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
