@@ -1,14 +1,35 @@
 // server.js
 // Complete, unified backend production engine for Magic Tortoise
-// Implements M-Pesa STK Push Express and Pay-As-You-Go eSIM management
+// Implements M-Pesa STK Push, Pay-As-You-Go eSIM management, and Firebase Syncing
 
 const express = require('express');
 const axios = require('axios');
+const admin = require('firebase-admin');
 const app = express();
 
 // Parse structured incoming payload buffers
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+
+// =========================================================================
+// FIREBASE ADMIN SDK ARCHITECTURE
+// =========================================================================
+// To avoid committing credential files, pass your service account strings via env
+const firebaseConfig = {
+    type: "service_account",
+    project_id: process.env.FIREBASE_PROJECT_ID,
+    private_key_id: process.env.FIREBASE_PRIVATE_KEY_ID,
+    private_key: process.env.FIREBASE_PRIVATE_KEY ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n') : undefined,
+    client_email: process.env.FIREBASE_CLIENT_EMAIL,
+    databaseURL: process.env.FIREBASE_DATABASE_URL // e.g., https://your-app.firebaseio.com
+};
+
+admin.initializeApp({
+    credential: admin.credential.cert(firebaseConfig),
+    databaseURL: firebaseConfig.databaseURL
+});
+
+const db = admin.database();
 
 // =========================================================================
 // SECURITY ARCHITECTURE: ENVIRONMENT REGISTRATION ARCHIVE
@@ -18,9 +39,9 @@ const PORT = process.env.PORT || 3000;
 // M-Pesa Production Variables
 const MPESA_CONSUMER_KEY = process.env.MPESA_CONSUMER_KEY;
 const MPESA_CONSUMER_SECRET = process.env.MPESA_CONSUMER_SECRET;
-const MPESA_TILL_SHORTCODE = process.env.MPESA_TILL_SHORTCODE; // Your live shortcode (Till/Store Number)
-const MPESA_PASSKEY = process.env.MPESA_PASSKEY; // Received in email upon completing Go-Live
-const MPESA_CALLBACK_URL = process.env.MPESA_CALLBACK_URL; // Your Render App Domain URL + /api/mpesa/callback
+const MPESA_TILL_SHORTCODE = process.env.MPESA_TILL_SHORTCODE; 
+const MPESA_PASSKEY = process.env.MPESA_PASSKEY; 
+const MPESA_CALLBACK_URL = process.env.MPESA_CALLBACK_URL; 
 
 // Wholesale eSIM Provider Variables
 const ESIM_API_URL = process.env.ESIM_API_URL || 'https://api.esim.tech/v1';
@@ -70,14 +91,13 @@ async function generateMpesaToken() {
 // ENDPOINT 1: LIPA NA M-PESA EXPRESS (STK PUSH INITIATOR)
 // =========================================================================
 app.post('/api/mpesa/stkpush', async (req, res) => {
-    const { phoneNumber, amount } = req.body;
+    const { phoneNumber, amount, uid } = req.body;
 
-    if (!phoneNumber || !amount) {
-        return res.status(400).json({ success: false, error: 'Target mobile footprint and numeric amount parameters required.' });
+    if (!phoneNumber || !amount || !uid) {
+        return res.status(400).json({ success: false, error: 'Target mobile footprint, amount, and user identification parameters required.' });
     }
 
-    // Format phone constraint cleanly to standard 254XXXXXXXXX string format
-    let cleanPhone = phoneNumber.trim().replace(/+/g, '');
+    let cleanPhone = phoneNumber.trim().replace(/\+/g, '');
     if (cleanPhone.startsWith('0')) {
         cleanPhone = '254' + cleanPhone.substring(1);
     } else if (cleanPhone.startsWith('7') || cleanPhone.startsWith('1')) {
@@ -87,22 +107,24 @@ app.post('/api/mpesa/stkpush', async (req, res) => {
     try {
         const token = await generateMpesaToken();
         const timestamp = getMpesaTimestamp();
-        
-        // Generate security password required for production validation checks
         const password = Buffer.from(`${MPESA_TILL_SHORTCODE}${MPESA_PASSKEY}${timestamp}`).toString('base64');
+
+        // Pass the user's unique ID inside the CallBackURL query parameter string 
+        // to retrieve it inside the asynchronous callback hook effortlessly.
+        const dynamicCallbackUrl = `${MPESA_CALLBACK_URL}?uid=${uid}`;
 
         const stkPayload = {
             BusinessShortCode: MPESA_TILL_SHORTCODE,
             Password: password,
             Timestamp: timestamp,
-            TransactionType: 'CustomerBuyGoodsOnline', // Correct type indicator for Till transaction allocations
+            TransactionType: 'CustomerBuyGoodsOnline', 
             Amount: Math.round(amount),
             PartyA: cleanPhone,
             PartyB: MPESA_TILL_SHORTCODE,
             PhoneNumber: cleanPhone,
-            CallBackURL: MPESA_CALLBACK_URL,
+            CallBackURL: dynamicCallbackUrl,
             AccountReference: 'Magic Tortoise App',
-            TransactionDesc: 'Wallet Deposit Load'
+            TransactionDesc: `Deposit UID: ${uid}`
         };
 
         const response = await axios.post(mpesaStkUrl, stkPayload, {
@@ -113,60 +135,59 @@ app.post('/api/mpesa/stkpush', async (req, res) => {
             success: true,
             message: 'STK push challenge fired to handset device successfully.',
             merchantRequestId: response.data.MerchantRequestID,
-            checkoutRequestId: response.data.CheckoutRequestID,
-            responseCode: response.data.ResponseCode
+            checkoutRequestId: response.data.CheckoutRequestID
         });
 
     } catch (error) {
         console.error('STK Push Request Dispatch Fail:', error.response ? error.response.data : error.message);
-        return res.status(500).json({
-            success: false,
-            error: 'Failed to complete internal Safaricom Daraja signaling handshakes.'
-        });
+        return res.status(500).json({ success: false, error: 'Failed to complete internal Safaricom Daraja signaling handshakes.' });
     }
 });
 
 // =========================================================================
-// ENDPOINT 2: THE SECURE WEBHOOK CALLBACK PROCESSOR
+// ENDPOINT 2: THE SECURE WEBHOOK CALLBACK PROCESSOR (UPDATES FIREBASE)
 // =========================================================================
 app.post('/api/mpesa/callback', async (req, res) => {
     try {
+        const { uid } = req.query; // Capture the user ID securely from query context
         const { Body } = req.body;
         
         if (!Body || !Body.stkCallback) {
-            console.warn('Inbound signal validation skipped: Incomplete network payload blueprint.');
             return res.status(200).send({ ResultCode: 1, ResultDesc: 'Rejected structural mismatch.' });
         }
 
         const callbackData = Body.stkCallback;
         const resultCode = callbackData.ResultCode;
-        const checkoutRequestId = callbackData.CheckoutRequestID;
 
-        // Code 0 explicitly validates completion approval from user handset
-        if (resultCode === 0) {
+        if (resultCode === 0 && uid) {
             const metadataItems = callbackData.CallbackMetadata.Item;
-            
             let mpesaReceipt = '';
             let transactionAmount = 0;
-            let transactionPhone = '';
 
             metadataItems.forEach(item => {
                 if (item.Name === 'MpesaReceiptNumber') mpesaReceipt = item.Value;
                 if (item.Name === 'Amount') transactionAmount = item.Value;
-                if (item.Name === 'PhoneNumber') transactionPhone = item.Value;
             });
 
-            console.log(`[SUCCESS] Payment verified: ${mpesaReceipt} | KES ${transactionAmount} from ${transactionPhone}`);
+            console.log(`[SUCCESS] Verified Payment: ${mpesaReceipt} | KES ${transactionAmount} for UID: ${uid}`);
             
-            // TODO: Wire your internal database or Firebase Admin SDK action directly here:
-            // Example: database.ref(`users/byPhone/${transactionPhone}/balance`).increment(transactionAmount);
+            // Core Firebase Integration: Increment rolling balance Node atomicity safely
+            const balanceRef = db.ref(`users/${uid}/balance`);
+            await balanceRef.transaction((currentBalance) => {
+                return (currentBalance || 0) + Number(transactionAmount);
+            });
 
-        } else {
-            console.info(`[CANCEL/FAIL] Transaction Reference [${checkoutRequestId}] dropped by user. Code: ${resultCode}`);
+            // Keep transaction receipt data on file inside a clean user logs node
+            await db.ref(`users/${uid}/transactions/${mpesaReceipt}`).set({
+                amount: transactionAmount,
+                timestamp: admin.database.ServerValue.TIMESTAMP,
+                type: 'deposit',
+                status: 'completed'
+            });
+
         }
 
-        // Return a strict acknowledgment vector directly to the Safaricom infrastructure gateway
-        return res.status(200).json({ ResultCode: 0, ResultDesc: 'Callback delivered and integrated safely.' });
+        return res.status(200).json({ ResultCode: 0, ResultDesc: 'Callback processed and synced to Firebase.' });
 
     } catch (error) {
         console.error('CRITICAL: Server exception occurred processing webhook sequence:', error.message);
@@ -175,11 +196,17 @@ app.post('/api/mpesa/callback', async (req, res) => {
 });
 
 // =========================================================================
-// ESIM MANAGEMENT REGION: PAY-AS-YOU-GO STRUCTURAL INTERFACES
+// ESIM MANAGEMENT REGION: PROVISIONING AND BALANCING SYNCED TO FIREBASE
 // =========================================================================
 
-// Provision a brand new active eSIM line
+// Provision a new active eSIM and write tracking vectors to Firebase
 app.post('/api/esim/provision', async (req, res) => {
+    const { uid } = req.body;
+
+    if (!uid) {
+        return res.status(400).json({ success: false, error: 'User unique identification parameter required.' });
+    }
+
     try {
         const response = await esimClient.post('/esims', {
             type: 'payg',
@@ -187,26 +214,32 @@ app.post('/api/esim/provision', async (req, res) => {
         });
 
         if (response.data && response.data.id && response.data.iccid) {
-            return res.status(200).json({
-                success: true,
+            const esimPayload = {
                 esimId: response.data.id,
                 iccid: response.data.iccid,
                 qrCodeData: response.data.qr_code,
-                dataBalanceMb: response.data.balance ? response.data.balance.data_mb : 0
-            });
+                downloaded: true, // Verification tracking switch flag
+                allocatedDataMb: response.data.balance ? response.data.balance.data_mb : 0,
+                updatedAt: admin.database.ServerValue.TIMESTAMP
+            };
+
+            // Commit profile information cleanly into the specific User record
+            await db.ref(`users/${uid}/esim`).set(esimPayload);
+
+            return res.status(200).json({ success: true, ...esimPayload });
         }
-        return res.status(500).json({ success: false, error: 'Incomplete token block signature.' });
+        return res.status(500).json({ success: false, error: 'Incomplete payload block signature from provider.' });
     } catch (error) {
         return res.status(500).json({ success: false, error: error.message });
     }
 });
 
-// Top-up precise megabytes onto an existing line
+// Top-up precise megabytes when consuming balance or viewing video ads
 app.post('/api/esim/topup', async (req, res) => {
-    const { esimId, dataMb } = req.body;
+    const { uid, esimId, dataMb } = req.body;
 
-    if (!esimId || !dataMb) {
-        return res.status(400).json({ success: false, error: 'Profile identity tracker and sizing parameters required.' });
+    if (!uid || !esimId || !dataMb) {
+        return res.status(400).json({ success: false, error: 'Required tracking parameters missing.' });
     }
 
     try {
@@ -214,34 +247,42 @@ app.post('/api/esim/topup', async (req, res) => {
             data_mb: parseInt(dataMb, 10)
         });
 
+        const currentNewBalance = response.data.new_balance_mb;
+
+        // Synchronize updated metrics straight into Firebase
+        await db.ref(`users/${uid}/esim/allocatedDataMb`).set(currentNewBalance);
+
         return res.status(200).json({
             success: true,
-            newBalanceMb: response.data.new_balance_mb,
-            costCharged: response.data.charged,
-            currency: response.data.currency
+            newBalanceMb: currentNewBalance,
+            costCharged: response.data.charged
         });
     } catch (error) {
         return res.status(500).json({ success: false, error: error.message });
     }
 });
 
-// Poll the real-time consumption data straight from the network hardware switch
-app.get('/api/esim/status/:esimId', async (req, res) => {
-    const { esimId } = req.params;
+// Poll the status tracking data directly from network nodes
+app.get('/api/esim/status/:uid/:esimId', async (req, res) => {
+    const { uid, esimId } = req.params;
 
     try {
         const response = await esimClient.get(`/esims/${esimId}`);
+        const currentBalance = response.data.balance ? response.data.balance.data_mb : 0;
+
+        // Maintain continuous alignment by updating real-time data back into Firebase
+        await db.ref(`users/${uid}/esim/allocatedDataMb`).set(currentBalance);
+
         return res.status(200).json({
             success: true,
             status: response.data.status,
-            currentBalanceMb: response.data.balance ? response.data.balance.data_mb : 0
+            currentBalanceMb: currentBalance
         });
     } catch (error) {
         return res.status(500).json({ success: false, error: error.message });
     }
 });
 
-// Start the network daemon core
 app.listen(PORT, () => {
     console.log(`Magic Tortoise Core Engine initializing online via Port [${PORT}]...`);
 });
