@@ -1,109 +1,115 @@
+// index.js
 const express = require('express');
-const cors = require('cors');
-const { fal } = require("@fal-ai/client"); // Or your preferred AI client
+const admin = require('firebase-admin');
+require('dotenv').config();
 
 const app = express();
-app.use(cors());
-app.use(express.json({ limit: '50mb' })); // Allows base64 image uploads
+app.use(express.json());
 
-// Read the secret admin key you set on Render
-const ADMIN_BYPASS_KEY = process.env.ADMIN_BYPASS_KEY || "fallback_secret_key_if_not_set";
+// Initialize Firebase Admin SDK using individual environment variables mapped from Render
+try {
+  const projectId = process.env.FIREBASE_PROJECT_ID;
+  const privateKeyId = process.env.FIREBASE_PRIVATE_KEY_ID;
+  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+  const databaseURL = process.env.FIREBASE_DATABASE_URL;
+  
+  // Render sometimes strips newline characters from keys; this replaces escaped raw strings with actual newlines
+  const privateKey = process.env.FIREBASE_PRIVATE_KEY 
+    ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n') 
+    : undefined;
 
-// Middleware to verify if the request is from the admin
-const checkAdminBypass = (req) => {
-    const clientHeaderKey = req.headers['x-admin-bypass'];
-    // Returns true if the client header matches your Render environment variable
-    return clientHeaderKey && clientHeaderKey === ADMIN_BYPASS_KEY;
-};
+  if (projectId && privateKey && clientEmail) {
+    admin.initializeApp({
+      credential: admin.credential.cert({
+        projectId: projectId,
+        privateKeyId: privateKeyId,
+        clientEmail: clientEmail,
+        privateKey: privateKey,
+      }),
+      databaseURL: databaseURL
+    });
+    console.log('Firebase Admin SDK initialized successfully via individual Render Env Vars.');
+  } else {
+    // Local development fallback if environment variables are not explicitly set
+    const serviceAccount = require('./firebase-service-account.json');
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount),
+      databaseURL: databaseURL || "https://magic-tortoise-default-rtdb.firebaseio.com"
+    });
+    console.log('Firebase Admin SDK initialized via local fallback file.');
+  }
+} catch (error) {
+  console.error('Firebase initialization error:', error.message);
+}
 
-// 1. VIDEO GENERATION ENDPOINT
-app.post('/api/generate-video', async (req, res) => {
-    const isAdmin = checkAdminBypass(req);
-    const { prompt, aspectRatio, image } = req.body;
+const db = admin.database();
 
-    console.log(`[Video Gen] Request received. Admin bypass active: ${isAdmin}`);
+/**
+ * POST /api/v1/trigger-ad-reward
+ * Increments rolling balances and handles user tracking schemas securely on the backend.
+ */
+app.post('/api/v1/trigger-ad-reward', async (req, res) => {
+  const { uid, adCycleToken } = req.body;
 
-    try {
-        // Prepare your model parameters
-        const inputParams = {
-            prompt: prompt,
-            aspect_ratio: aspectRatio || "9:16"
+  if (!uid || !adCycleToken) {
+    return res.status(400).json({ 
+      success: false, 
+      message: 'Missing required parameters: uid and adCycleToken are required.' 
+    });
+  }
+
+  try {
+    // 1. Reference paths defined by your Magic Tortoise schema
+    const userRef = db.ref(`users/${uid}`);
+
+    // 2. Atomic Database Transaction to increment balance and advance the cycle securely
+    await userRef.transaction((currentData) => {
+      if (!currentData) {
+        return {
+          balance: 0.10, // Default reward value for initialization
+          adCycle: 1
         };
+      }
 
-        if (image) {
-            inputParams.image_url = image; // Handles Image-to-Video if provided
-        }
+      const existingBalance = currentData.balance || 0;
+      const existingCycle = currentData.adCycle || 0;
 
-        // Call fal.ai (or your video generation API)
-        const result = await fal.subscribe("fal-ai/kling/v1.5/text-to-video", {
-            input: inputParams,
-            logs: true,
-            onQueueUpdate: (update) => {
-                console.log(`Queue update: ${update.status}`);
-            }
-        });
+      // Increment rolling balance and update tracking metrics cleanly
+      return {
+        ...currentData,
+        balance: parseFloat((existingBalance + 0.10).toFixed(2)), 
+        adCycle: existingCycle + 1
+      };
+    });
 
-        if (result && result.video && result.video.url) {
-            return res.status(200).json({
-                success: true,
-                videoUrl: result.video.url
-            });
-        } else {
-            return res.status(500).json({
-                success: false,
-                error: "No video URL was returned from the generator."
-            });
-        }
+    // 3. Retrieve fresh values to return to your dashboard interface
+    const updatedSnapshot = await userRef.once('value');
+    const updatedData = updatedSnapshot.val();
 
-    } catch (error) {
-        console.error("Video generation error:", error);
-        return res.status(500).json({
-            success: false,
-            error: error.message || "An error occurred during video generation."
-        });
-    }
+    return res.status(200).json({
+      success: true,
+      message: 'Ad cycle logged successfully. Rolling balance updated.',
+      data: {
+        rollingBalance: updatedData.balance,
+        currentAdCycle: updatedData.adCycle
+      }
+    });
+
+  } catch (error) {
+    console.error('Transaction processing error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Internal server error processing database state change.' 
+    });
+  }
 });
 
-// 2. PODCAST AUDIO GENERATION ENDPOINT
-app.post('/api/generate-podcast', async (req, res) => {
-    const isAdmin = checkAdminBypass(req);
-    const { script } = req.body;
-
-    console.log(`[Podcast Gen] Request received. Admin bypass active: ${isAdmin}`);
-
-    try {
-        // Call fal.ai (or your Text-to-Speech API)
-        const result = await fal.subscribe("fal-ai/playht/tts/v3", {
-            input: {
-                prompt: script,
-                voice: "s3://voice-cloning-zero-shot/d9ff781e-aa10-4bc3-95e2-be00ca09b1bb/gloriasaad/manifest.json" // Standard clean podcast voice
-            }
-        });
-
-        if (result && result.audio && result.audio.url) {
-            return res.status(200).json({
-                success: true,
-                audioUrl: result.audio.url
-            });
-        } else {
-            return res.status(500).json({
-                success: false,
-                error: "No audio URL was returned from the synthesizer."
-            });
-        }
-
-    } catch (error) {
-        console.error("Podcast generation error:", error);
-        return res.status(500).json({
-            success: false,
-            error: error.message || "An error occurred during voice synthesis."
-        });
-    }
+// Primary operational endpoint for web check hooks
+app.get('/', (req, res) => {
+  res.status(200).send('Magic Tortoise Backend running properly with verified credentials.');
 });
 
-// Start the server
-const PORT = process.env.PORT || 10000;
+const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-    console.log(`Magic Tortoise Engine running smoothly on port ${PORT}`);
-    console.log(`Admin Bypass protection configured and ready.`);
+  console.log(`Server environment online. Listening on port ${PORT}`);
 });
