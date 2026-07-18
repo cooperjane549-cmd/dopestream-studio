@@ -114,12 +114,11 @@ app.post('/api/v1/mpesa/stkpush', async (req, res) => {
     const timestamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14);
     const password = Buffer.from(`${process.env.MPESA_BUSINESS_SHORTCODE}${process.env.MPESA_PASSKEY}${timestamp}`).toString('base64');
 
-    // NOTE: Change 'CustomerPayBillOnline' to 'CustomerBuyGoodsOnline' if using a Till number instead of a PayBill
     const requestBody = {
       BusinessShortCode: process.env.MPESA_BUSINESS_SHORTCODE,
       Password: password,
       Timestamp: timestamp,
-      TransactionType: 'CustomerPayBillOnline',
+      TransactionType: 'CustomerPayBillOnline', 
       Amount: Math.round(amount),
       PartyA: formattedPhone,
       PartyB: process.env.MPESA_BUSINESS_SHORTCODE,
@@ -135,12 +134,11 @@ app.post('/api/v1/mpesa/stkpush', async (req, res) => {
 
     return res.status(200).json({ success: true, data: response.data });
   } catch (error) {
-    console.error('M-Pesa STK Error:', error.response?.data || error.message);
+    console.error('M-Pesa STK Error Payload Trace:', error.response?.data || error.message);
     return res.status(500).json({ success: false, error: error.response?.data || error.message });
   }
 });
 
-// M-Pesa Callback Endpoint
 app.post('/api/v1/mpesa-callback', async (req, res) => {
   const { uid } = req.query;
   const callbackData = req.body?.Body?.stkCallback;
@@ -157,13 +155,15 @@ app.post('/api/v1/mpesa-callback', async (req, res) => {
 });
 
 // =========================================================================
-// 4. PESAPAL V3 INTEGRATION ROUTES
+// 4. PESAPAL V3 INTEGRATION ROUTES (LIVE ENVIRONMENT TARGETED)
 // =========================================================================
 async function getPesapalToken() {
-  const env = process.env.PESAPAL_ENV || 'sandbox';
+  const env = process.env.PESAPAL_ENV || 'live';
   const url = env === 'live'
     ? 'https://api.pesapal.com/api/Auth/RequestToken'
-    : 'https://cybqa.pesapal.com/pesapalv3/api/Auth/RequestToken'; // FIX: Corrected sandbox endpoint URL
+    : 'https://cybqa.pesapal.com/pesapalv3/api/Auth/RequestToken';
+
+  console.log(`PesaPal establishing request authorization via [${env}] environment profile...`);
 
   const response = await axios.post(url, {
     consumer_key: process.env.PESAPAL_CONSUMER_KEY,
@@ -184,16 +184,17 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
 
   try {
     const token = await getPesapalToken();
-    const env = process.env.PESAPAL_ENV || 'sandbox';
+    const env = process.env.PESAPAL_ENV || 'live';
     const url = env === 'live'
       ? 'https://api.pesapal.com/api/Transactions/SubmitOrderRequest'
-      : 'https://cybqa.pesapal.com/pesapalv3/api/Transactions/SubmitOrderRequest'; // FIX: Corrected sandbox endpoint URL
+      : 'https://cybqa.pesapal.com/pesapalv3/api/Transactions/SubmitOrderRequest';
 
     const merchantReference = `MT-${uid}-${Date.now()}`;
     const baseServerUrl = process.env.SERVER_BASE_URL || "https://magic-tortoise-backend.onrender.com";
 
     const orderPayload = {
       id: merchantReference,
+      currency: "KES",
       amount: parseFloat(amount),
       description: "Magic Tortoise Wallet Funding",
       callback_url: `${baseServerUrl}/api/v1/pesapal-callback`,
@@ -204,7 +205,7 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
       }
     };
 
-    console.log("Submitting order payload to PesaPal:", orderPayload);
+    console.log("Submitting production checkout payload to PesaPal V3:", orderPayload);
 
     const response = await axios.post(url, orderPayload, {
       headers: { 
@@ -223,24 +224,22 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
         orderTrackingId: response.data?.order_tracking_id || merchantReference 
       });
     } else {
-      console.error("PesaPal responded successfully but missing checkout URL properties:", response.data);
-      return res.status(502).json({ success: false, message: "Invalid payload mapping contract from gateway." });
+      console.error("Missing expected checkout structural nodes:", response.data);
+      return res.status(502).json({ success: false, message: "Invalid endpoint contract signature response." });
     }
 
   } catch (error) {
-    console.error('PesaPal Error Processing Request:', error.response?.data || error.message);
+    console.error('PesaPal Production API Fault:', error.response?.data || error.message);
     return res.status(500).json({ success: false, error: error.response?.data || error.message });
   }
 });
 
-// PesaPal Callback Route placeholder
 app.get('/api/v1/pesapal-callback', async (req, res) => {
   const { OrderTrackingId, OrderMerchantReference } = req.query;
-  console.log(`PesaPal completed user checkout redirect tracking reference signal: ${OrderTrackingId}`);
+  console.log(`PesaPal pipeline returned execution handle tracking trace reference: ${OrderTrackingId}`);
   res.status(200).send("<h3>Payment Received! You can close this window and return to Magic Tortoise App.</h3>");
 });
 
-// Root check endpoint
 app.get('/', (req, res) => {
   res.status(200).send('Magic Tortoise Gateway running fine.');
 });
