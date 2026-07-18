@@ -114,6 +114,7 @@ app.post('/api/v1/mpesa/stkpush', async (req, res) => {
     const timestamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14);
     const password = Buffer.from(`${process.env.MPESA_BUSINESS_SHORTCODE}${process.env.MPESA_PASSKEY}${timestamp}`).toString('base64');
 
+    // NOTE: Change 'CustomerPayBillOnline' to 'CustomerBuyGoodsOnline' if using a Till number instead of a PayBill
     const requestBody = {
       BusinessShortCode: process.env.MPESA_BUSINESS_SHORTCODE,
       Password: password,
@@ -162,7 +163,7 @@ async function getPesapalToken() {
   const env = process.env.PESAPAL_ENV || 'sandbox';
   const url = env === 'live'
     ? 'https://api.pesapal.com/api/Auth/RequestToken'
-    : 'https://cybshopperv3.pesapal.com/b2c/api/Auth/RequestToken';
+    : 'https://cybqa.pesapal.com/pesapalv3/api/Auth/RequestToken'; // FIX: Corrected sandbox endpoint URL
 
   const response = await axios.post(url, {
     consumer_key: process.env.PESAPAL_CONSUMER_KEY,
@@ -186,7 +187,7 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
     const env = process.env.PESAPAL_ENV || 'sandbox';
     const url = env === 'live'
       ? 'https://api.pesapal.com/api/Transactions/SubmitOrderRequest'
-      : 'https://cybshopperv3.pesapal.com/b2c/api/Transactions/SubmitOrderRequest';
+      : 'https://cybqa.pesapal.com/pesapalv3/api/Transactions/SubmitOrderRequest'; // FIX: Corrected sandbox endpoint URL
 
     const merchantReference = `MT-${uid}-${Date.now()}`;
     const baseServerUrl = process.env.SERVER_BASE_URL || "https://magic-tortoise-backend.onrender.com";
@@ -213,7 +214,6 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
       }
     });
 
-    // CRITICAL CORRECTION: Safeguarding verification layout structure mapping
     const redirectUrl = response.data?.redirect_url || response.data?.message;
 
     if (redirectUrl) {
@@ -237,7 +237,6 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
 app.get('/api/v1/pesapal-callback', async (req, res) => {
   const { OrderTrackingId, OrderMerchantReference } = req.query;
   console.log(`PesaPal completed user checkout redirect tracking reference signal: ${OrderTrackingId}`);
-  // In a real application, you'd make a transaction status request check here to credit user balance
   res.status(200).send("<h3>Payment Received! You can close this window and return to Magic Tortoise App.</h3>");
 });
 
