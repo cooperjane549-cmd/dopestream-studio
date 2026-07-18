@@ -40,6 +40,17 @@ try {
 
 const db = admin.database();
 
+// Helper to sanitize Kenyan phone numbers to standard 2547XXXXXXXX/2541XXXXXXXX format
+function formatKenyanPhoneNumber(phone) {
+  let cleaned = phone.replace(/\s+/g, '').replace(/[+\-]/g, '');
+  if (cleaned.startsWith('0')) {
+    cleaned = '254' + cleaned.substring(1);
+  } else if (cleaned.startsWith('7') || cleaned.startsWith('1')) {
+    cleaned = '254' + cleaned;
+  }
+  return cleaned;
+}
+
 // =========================================================================
 // 2. AD REWARD TRACKING ENDPOINT
 // =========================================================================
@@ -86,10 +97,12 @@ async function getMpesaToken() {
 }
 
 app.post('/api/v1/mpesa/stkpush', async (req, res) => {
-  const { phoneNumber, amount, uid } = req.body; // phoneNumber format: 2547XXXXXXXX
+  const { phoneNumber, amount, uid } = req.body;
   if (!phoneNumber || !amount || !uid) {
     return res.status(400).json({ success: false, message: 'Missing phoneNumber, amount, or uid' });
   }
+
+  const formattedPhone = formatKenyanPhoneNumber(phoneNumber);
 
   try {
     const token = await getMpesaToken();
@@ -107,10 +120,10 @@ app.post('/api/v1/mpesa/stkpush', async (req, res) => {
       Timestamp: timestamp,
       TransactionType: 'CustomerPayBillOnline',
       Amount: Math.round(amount),
-      PartyA: phoneNumber,
+      PartyA: formattedPhone,
       PartyB: process.env.MPESA_BUSINESS_SHORTCODE,
-      PhoneNumber: phoneNumber,
-      CallBackURL: `${process.env.MPESA_CALLBACK_URL}?uid=${uid}`,
+      PhoneNumber: formattedPhone,
+      CallBackURL: `${process.env.MPESA_CALLBACK_URL || 'https://magic-tortoise-backend.onrender.com/api/v1/mpesa-callback'}?uid=${uid}`,
       AccountReference: 'MagicTortoise',
       TransactionDesc: 'Wallet Top Up'
     };
@@ -129,14 +142,12 @@ app.post('/api/v1/mpesa/stkpush', async (req, res) => {
 // M-Pesa Callback Endpoint
 app.post('/api/v1/mpesa-callback', async (req, res) => {
   const { uid } = req.query;
-  const callbackData = req.body.Body.stkCallback;
+  const callbackData = req.body?.Body?.stkCallback;
   
-  if (callbackData.ResultCode === 0) {
-    // Payment Successful! Extract amount paid
-    const amountItem = callbackData.CallbackMetadata.Item.find(item => item.Name === 'Amount');
+  if (callbackData && callbackData.ResultCode === 0) {
+    const amountItem = callbackData.CallbackMetadata?.Item?.find(item => item.Name === 'Amount');
     const amountPaid = amountItem ? amountItem.Value : 0;
     
-    // Increment the balance node inside Firebase dynamically
     const balanceRef = db.ref(`users/${uid}/balance`);
     await balanceRef.transaction((currentBalance) => (currentBalance || 0) + amountPaid);
     console.log(`Successfully credited ${amountPaid} to user: ${uid}`);
@@ -156,6 +167,8 @@ async function getPesapalToken() {
   const response = await axios.post(url, {
     consumer_key: process.env.PESAPAL_CONSUMER_KEY,
     consumer_secret: process.env.PESAPAL_CONSUMER_SECRET
+  }, {
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }
   });
   return response.data.token;
 }
@@ -166,6 +179,8 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Missing parameters.' });
   }
 
+  const formattedPhone = phoneNumber ? formatKenyanPhoneNumber(phoneNumber) : "";
+
   try {
     const token = await getPesapalToken();
     const env = process.env.PESAPAL_ENV || 'sandbox';
@@ -173,30 +188,57 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
       ? 'https://api.pesapal.com/api/Transactions/SubmitOrderRequest'
       : 'https://cybshopperv3.pesapal.com/b2c/api/Transactions/SubmitOrderRequest';
 
-    const orderTrackingId = `MT-${uid}-${Date.now()}`;
+    const merchantReference = `MT-${uid}-${Date.now()}`;
+    const baseServerUrl = process.env.SERVER_BASE_URL || "https://magic-tortoise-backend.onrender.com";
 
     const orderPayload = {
-      id: orderTrackingId,
+      id: merchantReference,
       amount: parseFloat(amount),
       description: "Magic Tortoise Wallet Funding",
-      callback_url: `https://your-render-app-url.onrender.com/api/v1/pesapal-callback`,
-      notification_id: "", // Configured IPN ID if registering webhooks via API
+      callback_url: `${baseServerUrl}/api/v1/pesapal-callback`,
+      notification_id: process.env.PESAPAL_IPN_ID || "", 
       billing_address: {
         email_address: email,
-        phone_number: phoneNumber || ""
+        phone_number: formattedPhone
       }
     };
 
+    console.log("Submitting order payload to PesaPal:", orderPayload);
+
     const response = await axios.post(url, orderPayload, {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Content-Type': 'application/json' }
+      headers: { 
+        Authorization: `Bearer ${token}`, 
+        Accept: 'application/json', 
+        'Content-Type': 'application/json' 
+      }
     });
 
-    // PesaPal returns a redirect URL to display to the user in a WebView/browser
-    return res.status(200).json({ success: true, redirect_url: response.data.redirect_url, orderTrackingId });
+    // CRITICAL CORRECTION: Safeguarding verification layout structure mapping
+    const redirectUrl = response.data?.redirect_url || response.data?.message;
+
+    if (redirectUrl) {
+      return res.status(200).json({ 
+        success: true, 
+        redirect_url: redirectUrl, 
+        orderTrackingId: response.data?.order_tracking_id || merchantReference 
+      });
+    } else {
+      console.error("PesaPal responded successfully but missing checkout URL properties:", response.data);
+      return res.status(502).json({ success: false, message: "Invalid payload mapping contract from gateway." });
+    }
+
   } catch (error) {
-    console.error('PesaPal Error:', error.response?.data || error.message);
+    console.error('PesaPal Error Processing Request:', error.response?.data || error.message);
     return res.status(500).json({ success: false, error: error.response?.data || error.message });
   }
+});
+
+// PesaPal Callback Route placeholder
+app.get('/api/v1/pesapal-callback', async (req, res) => {
+  const { OrderTrackingId, OrderMerchantReference } = req.query;
+  console.log(`PesaPal completed user checkout redirect tracking reference signal: ${OrderTrackingId}`);
+  // In a real application, you'd make a transaction status request check here to credit user balance
+  res.status(200).send("<h3>Payment Received! You can close this window and return to Magic Tortoise App.</h3>");
 });
 
 // Root check endpoint
