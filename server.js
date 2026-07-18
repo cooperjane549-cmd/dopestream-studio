@@ -40,7 +40,7 @@ try {
 
 const db = admin.database();
 
-// Helper to sanitize Kenyan phone numbers to standard 2547XXXXXXXX/2541XXXXXXXX format
+// Helper to sanitize Kenyan phone numbers to standard 2547XXXXXXXX format
 function formatKenyanPhoneNumber(phone) {
   let cleaned = phone.replace(/\s+/g, '').replace(/[+\-]/g, '');
   if (cleaned.startsWith('0')) {
@@ -155,15 +155,17 @@ app.post('/api/v1/mpesa-callback', async (req, res) => {
 });
 
 // =========================================================================
-// 4. PESAPAL V3 INTEGRATION ROUTES (LIVE ENVIRONMENT TARGETED)
+// 4. PESAPAL V3 INTEGRATION ROUTES (STRICT LIVE API ENDPOINTS)
 // =========================================================================
 async function getPesapalToken() {
   const env = process.env.PESAPAL_ENV || 'live';
+  
+  // FIX: Updated URLs to point directly to the V3 production gateway API domain
   const url = env === 'live'
-    ? 'https://api.pesapal.com/api/Auth/RequestToken'
+    ? 'https://pay.pesapal.com/v3/api/Auth/RequestToken'
     : 'https://cybqa.pesapal.com/pesapalv3/api/Auth/RequestToken';
 
-  console.log(`PesaPal establishing request authorization via [${env}] environment profile...`);
+  console.log(`PesaPal requesting authorization token from: ${url}`);
 
   const response = await axios.post(url, {
     consumer_key: process.env.PESAPAL_CONSUMER_KEY,
@@ -185,8 +187,10 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
   try {
     const token = await getPesapalToken();
     const env = process.env.PESAPAL_ENV || 'live';
+    
+    // FIX: Updated order submission URL to point directly to V3 production gateway API domain
     const url = env === 'live'
-      ? 'https://api.pesapal.com/api/Transactions/SubmitOrderRequest'
+      ? 'https://pay.pesapal.com/v3/api/Transactions/SubmitOrderRequest'
       : 'https://cybqa.pesapal.com/pesapalv3/api/Transactions/SubmitOrderRequest';
 
     const merchantReference = `MT-${uid}-${Date.now()}`;
@@ -205,7 +209,7 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
       }
     };
 
-    console.log("Submitting production checkout payload to PesaPal V3:", orderPayload);
+    console.log(`Submitting production checkout payload to PesaPal V3 (${url}):`, orderPayload);
 
     const response = await axios.post(url, orderPayload, {
       headers: { 
@@ -224,19 +228,19 @@ app.post('/api/v1/pesapal/submit-order', async (req, res) => {
         orderTrackingId: response.data?.order_tracking_id || merchantReference 
       });
     } else {
-      console.error("Missing expected checkout structural nodes:", response.data);
-      return res.status(502).json({ success: false, message: "Invalid endpoint contract signature response." });
+      console.error("Missing expected redirect properties:", response.data);
+      return res.status(502).json({ success: false, message: "Invalid payload response contract." });
     }
 
   } catch (error) {
-    console.error('PesaPal Production API Fault:', error.response?.data || error.message);
+    console.error('PesaPal Production API Error:', error.response?.data || error.message);
     return res.status(500).json({ success: false, error: error.response?.data || error.message });
   }
 });
 
 app.get('/api/v1/pesapal-callback', async (req, res) => {
-  const { OrderTrackingId, OrderMerchantReference } = req.query;
-  console.log(`PesaPal pipeline returned execution handle tracking trace reference: ${OrderTrackingId}`);
+  const { OrderTrackingId } = req.query;
+  console.log(`PesaPal redirect loop completed. ID: ${OrderTrackingId}`);
   res.status(200).send("<h3>Payment Received! You can close this window and return to Magic Tortoise App.</h3>");
 });
 
